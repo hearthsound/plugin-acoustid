@@ -3,17 +3,25 @@
 //! The rules are the ones the verification interface documents: results below
 //! the configured confidence are ignored, and a result decides a verdict only
 //! when it carries at least one MusicBrainz recording. A recording matches when
-//! its MusicBrainz id is the one the server expected, or when its normalized
-//! title equals the expected title and the expected first artist is among its
-//! artists. The second rule matters because MusicBrainz keeps several
-//! recordings of one song (album, single, remaster), and a correct file often
+//! its MusicBrainz id is the one the server expected, or when its title is the
+//! expected title and an expected artist is credited on it, as
+//! [`crate::matching`] compares them: remaster, explicit, single-version,
+//! featured-artist and soundtrack qualifiers are ignored, and spellings are
+//! folded. The text rule matters because MusicBrainz keeps several recordings
+//! of one song (album, single, remaster), and a correct file often
 //! fingerprints to a different recording than the one the server resolved.
 //!
-//! A recording without a title or artists can only match by id, because a text
-//! comparison against absent metadata says nothing. When no recording matched
-//! and at least one remaining recording lacks that metadata, the verdict is
-//! unknown rather than a mismatch: the service could have identified the file
-//! but withheld the fields the comparison needs.
+//! A file is rejected only when AcoustID is sure it is a different song: a
+//! recording with a different title in the same writing system, or the same
+//! title by an unrelated artist. Everything text cannot decide is unknown
+//! rather than a mismatch, so a correct file is never rejected over spelling:
+//!
+//! - a recording without a title or artists, which can only match by id;
+//! - another version of the same song (live, remix, acoustic, a longer or
+//!   shorter form of the title), which is still the song the listener asked
+//!   for;
+//! - a title or artist written in another script (a Japanese title against
+//!   its romanization), or an expected track without artists.
 //!
 //! Everything here is pure: it never touches the network and never depends on
 //! the plugin bindings beyond their plain data types, so it is unit-tested on
@@ -25,7 +33,7 @@ use hearthsound_plugin::verification_provider::exports::hearthsound::plugin::ver
 };
 
 use crate::acoustid::{LookupResponse, LookupResult, Recording};
-use crate::normalize::normalize;
+use crate::matching::{ArtistMatch, TitleMatch, compare_artists, compare_titles};
 
 /// Namespace under which identified recordings are reported.
 pub const RECORDING_NAMESPACE: &str = "mb-recording";
@@ -68,11 +76,12 @@ pub fn expected_recording_id(expected: &ExpectedTrack) -> Option<&str> {
 ///
 /// # Returns
 ///
-/// A match when a remaining result carries the expected recording by id or by
-/// normalized title and artist, a mismatch when a remaining result carries
-/// recordings but none of them matches either way, and unknown when no
-/// remaining result carries a recording or when any remaining recording lacks
-/// the title or artists a text comparison needs. The score is the deciding
+/// A match when a remaining result carries the expected recording by id, or
+/// the same title with an expected artist credited; unknown when no remaining
+/// result carries a recording, when a remaining recording lacks the title or
+/// artists a text comparison needs, or when the closest recording is another
+/// version of the song or cannot be compared by text; and a mismatch when
+/// every remaining recording is a different song. The score is the deciding
 /// result's confidence, and the identified ids are the recordings of the
 /// deciding result.
 ///
@@ -101,11 +110,19 @@ pub fn decide(
         .collect();
     ranked.sort_by(|left, right| right.score.total_cmp(&left.score));
 
-    if let Some(hit) = ranked
-        .iter()
-        .find(|result| result_matches(result, expected, expected_id))
-    {
-        return match_result(hit);
+    let mut unsure: Option<(&LookupResult, String)> = None;
+    for result in &ranked {
+        for recording in &result.recordings {
+            match judge(recording, expected, expected_id) {
+                Judgement::Match => return match_result(result),
+                Judgement::Unsure(reason) => {
+                    if unsure.is_none() {
+                        unsure = Some((result, reason));
+                    }
+                }
+                Judgement::Different | Judgement::Incomplete => {}
+            }
+        }
     }
 
     // A recording without a title or artists cannot be compared by text, so a
@@ -117,71 +134,72 @@ pub fn decide(
         return incomplete_result();
     }
 
+    if let Some((result, reason)) = unsure {
+        return unsure_result(result, reason);
+    }
+
     if let Some(best) = ranked.first() {
-        return mismatch_result(best);
+        return mismatch_result(best, expected);
     }
 
     unknown_result()
 }
 
-/// Returns whether one lookup result identifies the expected recording.
+/// What one identified recording says about the expected track.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Judgement {
+    /// The recording is the expected track.
+    Match,
+    /// The recording may be the expected track; text cannot decide, for the
+    /// reason given.
+    Unsure(String),
+    /// The recording is a different song.
+    Different,
+    /// The recording lacks the title or artists a comparison needs.
+    Incomplete,
+}
+
+/// Judges one identified recording against the expected track.
 ///
 /// # Parameters
 ///
-/// - `result`: one remaining lookup result.
+/// - `recording`: one recording of a remaining lookup result.
 /// - `expected`: the track the server asked for.
 /// - `expected_id`: the MusicBrainz recording id the track carries, if any.
 ///
 /// # Returns
 ///
-/// `true` when a recording of the result carries `expected_id`, or when a
-/// recording's normalized title equals the expected title and the expected
-/// first artist is among its artists. Either rule alone is enough: one song
-/// often has several MusicBrainz recordings, so a correct file may identify a
-/// recording whose id differs from the one the server resolved.
-fn result_matches(
-    result: &LookupResult,
-    expected: &ExpectedTrack,
-    expected_id: Option<&str>,
-) -> bool {
-    result.recordings.iter().any(|recording| {
-        expected_id.is_some_and(|id| recording.id.trim().eq_ignore_ascii_case(id))
-            || recording_matches_text(recording, expected)
-    })
-}
-
-/// Returns whether a recording's title and artists match the expected ones.
-///
-/// # Parameters
-///
-/// - `recording`: the recording to compare.
-/// - `expected`: the track the server asked for.
-///
-/// # Returns
-///
-/// `true` when both normalized titles are equal and non-empty and the expected
-/// first artist is present, normalizes non-empty, and equals one of the
-/// recording's artists; `false` otherwise, including when either side lacks an
-/// artist.
-fn recording_matches_text(recording: &Recording, expected: &ExpectedTrack) -> bool {
-    let Some(title) = recording.title.as_deref() else {
-        return false;
-    };
-    let title = normalize(title);
-    if title.is_empty() || title != normalize(&expected.title) {
-        return false;
+/// [`Judgement::Match`] when the recording carries `expected_id`, or its title
+/// is the same and an expected artist is credited; [`Judgement::Unsure`] when
+/// it is another version of the song by an expected artist, or when the
+/// titles or artists cannot be compared; [`Judgement::Incomplete`] when it
+/// lacks a title or artists; and [`Judgement::Different`] otherwise.
+fn judge(recording: &Recording, expected: &ExpectedTrack, expected_id: Option<&str>) -> Judgement {
+    if expected_id.is_some_and(|id| recording.id.trim().eq_ignore_ascii_case(id)) {
+        return Judgement::Match;
     }
-
-    match expected.artists.first() {
-        Some(wanted) => {
-            let wanted = normalize(wanted);
-            !wanted.is_empty()
-                && recording
-                    .artists
-                    .iter()
-                    .any(|found| normalize(&found.name) == wanted)
+    if recording_lacks_metadata(recording) {
+        return Judgement::Incomplete;
+    }
+    let title = recording.title.as_deref().unwrap_or_default();
+    let credited: Vec<String> = recording
+        .artists
+        .iter()
+        .map(|artist| artist.name.clone())
+        .collect();
+    let titles = compare_titles(&expected.title, title);
+    let artists = compare_artists(&expected.artists, &credited);
+    let described = format!("`{title}` by {}", credited.join(", "));
+    match (titles, artists) {
+        (TitleMatch::Same, ArtistMatch::Same) => Judgement::Match,
+        (TitleMatch::Variant, ArtistMatch::Same) => {
+            Judgement::Unsure(format!("identified another version, {described}"))
         }
-        None => false,
+        (TitleMatch::Incomparable, ArtistMatch::Same | ArtistMatch::Incomparable)
+        | (TitleMatch::Same | TitleMatch::Variant, ArtistMatch::Incomparable) => Judgement::Unsure(
+            format!("identified {described}, which text cannot compare with the expected track"),
+        ),
+        _ => Judgement::Different,
     }
 }
 
@@ -220,11 +238,27 @@ fn match_result(result: &LookupResult) -> VerificationResult {
 
 /// Builds the result of the best remaining lookup result, which identifies a
 /// different recording.
-fn mismatch_result(result: &LookupResult) -> VerificationResult {
+fn mismatch_result(result: &LookupResult, expected: &ExpectedTrack) -> VerificationResult {
     VerificationResult {
         verdict: Verdict::Mismatch,
         score: confidence(result),
-        detail: Some(describe(result)),
+        detail: Some(format!(
+            "{}; expected `{}` by {}",
+            describe(result),
+            expected.title,
+            expected.artists.join(", ")
+        )),
+        identified: identified(result),
+    }
+}
+
+/// Builds the result of a recording that may be the expected track, which
+/// text cannot decide.
+fn unsure_result(result: &LookupResult, reason: String) -> VerificationResult {
+    VerificationResult {
+        verdict: Verdict::Unknown,
+        score: confidence(result),
+        detail: Some(reason),
         identified: identified(result),
     }
 }
@@ -504,7 +538,9 @@ mod tests {
     }
 
     #[test]
-    fn text_match_needs_an_artist_on_both_sides() {
+    fn an_expected_track_without_artists_stays_unknown() {
+        // Without an artist the title alone cannot accept the file, and it is
+        // the same title, so nothing says the file is wrong either.
         let mut expected = expected(&[]);
         expected.artists.clear();
 
@@ -514,7 +550,112 @@ mod tests {
             0.5,
         );
 
+        assert_eq!(result.verdict, Verdict::Unknown);
+    }
+
+    /// Builds a lookup response with one recording.
+    fn lookup(title: &str, artists: &[&str]) -> LookupResponse {
+        let artists: Vec<serde_json::Value> = artists
+            .iter()
+            .map(|name| serde_json::json!({ "id": OTHER_ID, "name": name }))
+            .collect();
+        let body = serde_json::json!({
+            "status": "ok",
+            "results": [{
+                "id": "cluster",
+                "score": 0.93,
+                "recordings": [{ "id": OTHER_ID, "title": title, "artists": artists }]
+            }]
+        });
+        serde_json::from_value(body).unwrap()
+    }
+
+    /// Builds an expected track without ids.
+    fn wanted(title: &str, artists: &[&str]) -> ExpectedTrack {
+        ExpectedTrack {
+            title: title.to_string(),
+            artists: artists.iter().map(|name| (*name).to_string()).collect(),
+            album: None,
+            duration_ms: None,
+            ids: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn accepts_catalog_titles_with_remaster_and_credit_qualifiers() {
+        // Titles from the catalog against the MusicBrainz titles AcoustID
+        // identified for the same files.
+        let cases = [
+            (
+                "Blitzkrieg Bop (2016 Remaster)",
+                "Blitzkrieg Bop",
+                "Ramones",
+            ),
+            ("Commando  (1999 Remaster)", "Commando", "Ramones"),
+            (
+                "Do You Remember Rock 'n' Roll Radio? (2002 Remaster)",
+                "Do You Remember Rock \u{2019}n\u{2019} Roll Radio?",
+                "Ramones",
+            ),
+            (
+                "Here Comes the Sun - Remastered 2009",
+                "Here Comes the Sun",
+                "The Beatles",
+            ),
+            ("Shape of You (feat. Stormzy)", "Shape of You", "Ed Sheeran"),
+        ];
+        for (catalog, musicbrainz, artist) in cases {
+            let result = decide(
+                &wanted(catalog, &[artist]),
+                &lookup(musicbrainz, &[artist]),
+                0.5,
+            );
+            assert_eq!(result.verdict, Verdict::Match, "{catalog}");
+        }
+    }
+
+    #[test]
+    fn another_version_of_the_song_is_not_rejected() {
+        let result = decide(
+            &wanted("Halo (Live)", &["Beyonc\u{e9}"]),
+            &lookup("Halo", &["Beyonc\u{e9}"]),
+            0.5,
+        );
+
+        assert_eq!(result.verdict, Verdict::Unknown);
+        let detail = result.detail.unwrap_or_default();
+        assert!(detail.contains("another version"), "{detail}");
+    }
+
+    #[test]
+    fn another_script_is_not_rejected() {
+        let result = decide(
+            &wanted("Sakura", &["Ikimonogakari"]),
+            &lookup(
+                "\u{3055}\u{304f}\u{3089}",
+                &["\u{3044}\u{304d}\u{3082}\u{306e}\u{304c}\u{304b}\u{308a}"],
+            ),
+            0.5,
+        );
+
+        assert_eq!(result.verdict, Verdict::Unknown);
+    }
+
+    #[test]
+    fn a_different_song_by_the_same_artist_is_rejected_with_both_names() {
+        let result = decide(
+            &wanted("Blitzkrieg Bop", &["Ramones"]),
+            &lookup("Judy Is a Punk", &["Ramones"]),
+            0.5,
+        );
+
         assert_eq!(result.verdict, Verdict::Mismatch);
+        let detail = result.detail.unwrap_or_default();
+        assert!(detail.contains("Judy Is a Punk"), "{detail}");
+        assert!(
+            detail.contains("expected `Blitzkrieg Bop` by Ramones"),
+            "{detail}"
+        );
     }
 
     #[test]

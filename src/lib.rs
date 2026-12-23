@@ -16,18 +16,23 @@
 //! A result decides a verdict only when its confidence reaches `minScore`
 //! (0.5 by default) and it carries a MusicBrainz recording. A recording
 //! matches when its MusicBrainz id is the `mb-recording` id the server
-//! expected, or when its normalized title equals the expected title and the
-//! expected first artist is among its artists. The second rule matters because
-//! one song usually has several MusicBrainz recordings (album, single,
-//! remaster), and a correct file often identifies a different one than the
-//! server resolved. The lookup asks for `meta=recordings` so those titles and
-//! artists arrive; a recording without them can only match by id, and a lookup
-//! where nothing matched but some recording lacked them answers `unknown`
-//! rather than rejecting a file the service could not fully describe.
+//! expected, or when its title is the expected title and an expected artist
+//! is credited on it. Titles are compared without the qualifiers catalogs add
+//! (`(2016 Remaster)`, `- Radio Edit`, `(feat. Guest)`, `[Explicit]`) and with
+//! spellings folded (accents, apostrophes, `&` and `and`, `Pt. II` and
+//! `Part 2`), because one song usually has several MusicBrainz recordings
+//! (album, single, remaster) and a correct file often identifies a different
+//! one than the server resolved. The lookup asks for `meta=recordings` so
+//! those titles and artists arrive.
 //!
-//! The pure logic sits in public modules ([`acoustid`], [`normalize`], [`url`],
-//! [`verdict`]); the binding-coupled glue - the HTTP transport and the plugin
-//! implementation - stays private.
+//! A file is rejected only when AcoustID is sure it is a different song.
+//! Another version of the same song (live, remix, acoustic), a title or artist
+//! in another script, and a recording without a title or artists answer
+//! `unknown`, which keeps the file.
+//!
+//! The pure logic sits in public modules ([`acoustid`], [`matching`],
+//! [`normalize`], [`url`], [`verdict`]); the binding-coupled glue - the HTTP
+//! transport and the plugin implementation - stays private.
 //!
 //! # Tests
 //!
@@ -54,6 +59,7 @@ use hearthsound_plugin::verification_provider::exports::hearthsound::plugin::ver
 
 pub mod acoustid;
 mod api;
+pub mod matching;
 pub mod normalize;
 pub mod url;
 pub mod verdict;
